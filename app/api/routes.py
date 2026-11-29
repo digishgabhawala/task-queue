@@ -6,7 +6,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile
 from sqlalchemy.orm import Session
 
-from .. import storage
+from .. import routing, storage
 from ..auth import (
     AuthUser,
     public_auth_config,
@@ -17,6 +17,7 @@ from ..auth import (
     require_producer_strict,
     require_worker,
 )
+from ..config import settings
 from ..db import get_db
 from ..models import Artifact, Task, Worker, WorkerKey
 from ..schemas import (
@@ -164,9 +165,10 @@ def list_workers(
 def submit_task(
     req: TaskSubmitRequest,
     db: Session = Depends(get_db),
-    _producer: AuthUser = Depends(require_producer),
+    producer: AuthUser = Depends(require_producer),
 ):
-    task = tsvc.submit_task(db, req.task_type, req.payload, req.lease_minutes, req.retention_hours)
+    task = tsvc.submit_task(db, req.task_type, req.payload, req.lease_minutes, req.retention_hours,
+                            actor=producer)
     return _serialize_task(task)
 
 
@@ -186,14 +188,22 @@ def claim_next(task_types: str = Query(..., description="comma-separated task_ty
               lease_minutes: int | None = Query(None, gt=0),
               db: Session = Depends(get_db),
               caller: AuthUser = Depends(require_worker)):
-    if caller.owner_user_id is not None and worker_id is not None:
+    if caller.owner_user_id is not None:
         # A user's key claims only as one of that user's registered workers,
         # so work is never attributed to someone else's machine.
+        if worker_id is None:
+            raise HTTPException(422, "worker_id is required for a user's worker key")
         worker = db.get(Worker, worker_id)
         if worker is None or worker.owner_user_id != caller.owner_user_id:
             raise HTTPException(409, f"worker {worker_id} is not registered with this key's owner")
-    claimed = tsvc.claim_next(db, task_types.split(","), worker_id or f"worker-{uuid.uuid4().hex[:8]}",
-                              lease_minutes)
+    requested = [t.strip() for t in task_types.split(",") if t.strip()]
+    allowed, refused = routing.split_task_types(
+        routing.parse_routes(settings.task_type_routes), routing.caller_identities(caller),
+        requested)
+    if not allowed:
+        raise HTTPException(403, "This worker key may not claim: " + ", ".join(refused))
+    claimed = tsvc.claim_next(db, allowed, worker_id or f"worker-{uuid.uuid4().hex[:8]}",
+                              lease_minutes, actor=caller)
     if claimed is None:
         return Response(status_code=204)
     return claimed
@@ -203,12 +213,28 @@ def claim_next(task_types: str = Query(..., description="comma-separated task_ty
 def get_task(
     task_id: str,
     db: Session = Depends(get_db),
-    _producer: AuthUser = Depends(require_producer),
+    producer: AuthUser = Depends(require_producer),
 ):
     try:
-        return _serialize_task(tsvc.get_task(db, task_id))
+        return _serialize_task(tsvc.get_task_for_producer(db, task_id, producer.id))
     except tsvc.TaskServiceError as e:
         raise HTTPException(404, str(e))
+
+
+@router.get("/tasks/{task_id}/events")
+def get_task_events(
+    task_id: str,
+    db: Session = Depends(get_db),
+    producer: AuthUser = Depends(require_producer),
+):
+    """Where a task ran: who submitted it, which worker claimed it, how it ended."""
+    try:
+        tsvc.get_task_for_producer(db, task_id, producer.id)
+    except tsvc.TaskServiceError as e:
+        raise HTTPException(404, str(e))
+    return [{"event": e.event, "actor": e.actor, "actor_user_id": e.actor_user_id,
+             "worker_id": e.worker_id, "created_at": e.created_at}
+            for e in tsvc.list_events(db, task_id)]
 
 
 @router.post("/tasks/{task_id}/complete")
@@ -216,10 +242,11 @@ def complete_task(
     task_id: str,
     req: TaskCompleteRequest,
     db: Session = Depends(get_db),
-    _worker: AuthUser = Depends(require_worker),
+    worker: AuthUser = Depends(require_worker),
 ):
     try:
-        return _serialize_task(tsvc.complete_task(db, task_id, req.claim_token, req.result))
+        return _serialize_task(tsvc.complete_task(db, task_id, req.claim_token, req.result,
+                                                  actor=worker))
     except tsvc.TaskServiceError as e:
         raise HTTPException(409, str(e))
 
@@ -229,10 +256,11 @@ def fail_task(
     task_id: str,
     req: TaskFailRequest,
     db: Session = Depends(get_db),
-    _worker: AuthUser = Depends(require_worker),
+    worker: AuthUser = Depends(require_worker),
 ):
     try:
-        return _serialize_task(tsvc.fail_task(db, task_id, req.claim_token, req.error))
+        return _serialize_task(tsvc.fail_task(db, task_id, req.claim_token, req.error,
+                                              actor=worker))
     except tsvc.TaskServiceError as e:
         raise HTTPException(409, str(e))
 

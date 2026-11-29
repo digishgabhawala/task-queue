@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..models import Task
+from ..models import Task, TaskEvent
 
 
 class TaskServiceError(Exception):
@@ -24,9 +24,21 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _event(db: Session, task_id: str, task_type: str, event: str, actor,
+           worker_id: str | None = None) -> None:
+    """Add an activity-log row in the caller's transaction. `actor` is an
+    auth.AuthUser (or anything with .id and .owner_user_id), or None for
+    internal callers, which are not logged."""
+    if actor is None:
+        return
+    db.add(TaskEvent(task_id=str(task_id), task_type=task_type, event=event, actor=actor.id,
+                     actor_user_id=getattr(actor, "owner_user_id", None), worker_id=worker_id))
+
+
 def submit_task(db: Session, task_type: str, payload: dict,
                 lease_minutes: int | None = None,
-                retention_hours: int | None = None) -> Task:
+                retention_hours: int | None = None,
+                actor=None) -> Task:
     resolved_lease_minutes = (
         lease_minutes if lease_minutes is not None else settings.default_lease_minutes
     )
@@ -45,8 +57,11 @@ def submit_task(db: Session, task_type: str, payload: dict,
         lease_minutes=resolved_lease_minutes,
         status="queued",
         expires_at=_now() + timedelta(hours=resolved_retention_hours),
+        submitted_by=actor.id if actor is not None else None,
     )
     db.add(task)
+    db.flush()
+    _event(db, task.id, task_type, "submitted", actor)
     db.commit()
     db.refresh(task)
     return task
@@ -66,6 +81,20 @@ def get_task(db: Session, task_id: str) -> Task:
     return task
 
 
+def get_task_for_producer(db: Session, task_id: str, producer_id: str) -> Task:
+    """A task the given producer submitted (or a pre-2026-11-30 task with no
+    recorded submitter). Another producer's task looks the same as a missing one."""
+    task = get_task(db, task_id)
+    if task.submitted_by is not None and task.submitted_by != producer_id:
+        raise TaskServiceError(f"task {task_id} not found")
+    return task
+
+
+def list_events(db: Session, task_id: str) -> list[TaskEvent]:
+    return list(db.query(TaskEvent).filter(TaskEvent.task_id == task_id)
+                .order_by(TaskEvent.id).all())
+
+
 def list_tasks(db: Session, status: str | None = None, task_type: str | None = None) -> list[Task]:
     q = db.query(Task)
     if status:
@@ -82,15 +111,22 @@ def list_tasks(db: Session, status: str | None = None, task_type: str | None = N
 # "nobody cares until someone else actually wants the work" reasoning as
 # image_service.py's existing is_stalled() check.
 _RECLAIM_SQL = text("""
-    UPDATE tasks
+    WITH expired AS (
+        SELECT id, claimed_by FROM tasks
+        WHERE status = 'claimed'
+          AND task_type = ANY(:task_types)
+          AND lease_expires_at < :now
+        FOR UPDATE
+    )
+    UPDATE tasks AS task
     SET status = 'queued', claimed_by = NULL, claim_token = NULL,
         claimed_at = NULL, lease_expires_at = NULL,
         progress_stage = NULL, progress_message = NULL,
         progress_current = NULL, progress_total = NULL,
         progress_updated_at = NULL
-    WHERE status = 'claimed'
-      AND task_type = ANY(:task_types)
-      AND lease_expires_at < :now
+    FROM expired
+    WHERE task.id = expired.id
+    RETURNING task.id, task.task_type, expired.claimed_by
 """)
 
 # FOR UPDATE SKIP LOCKED is the standard Postgres job-queue idiom -- two
@@ -125,8 +161,13 @@ _CLAIM_SQL = text("""
 """)
 
 
+class _System:
+    id = "system:lease-expired"
+    owner_user_id = None
+
+
 def claim_next(db: Session, task_types: list[str], worker_id: str,
-               lease_minutes: int | None = None) -> dict | None:
+               lease_minutes: int | None = None, actor=None) -> dict | None:
     """Returns a dict (not an ORM Task -- this is a raw claimed snapshot,
     including claim_token which the worker must present to complete/fail)
     or None if nothing queued matches task_types."""
@@ -134,7 +175,10 @@ def claim_next(db: Session, task_types: list[str], worker_id: str,
         raise TaskServiceError("lease_minutes must be greater than zero")
 
     now = _now()
-    db.execute(_RECLAIM_SQL, {"task_types": task_types, "now": now})
+    for expired in db.execute(_RECLAIM_SQL, {"task_types": task_types, "now": now}).all():
+        # The worker that held it may still have seen the data; keep that visible.
+        _event(db, expired.id, expired.task_type, "reclaimed", _System,
+               worker_id=expired.claimed_by)
 
     claim_token = str(uuid.uuid4())
     row = db.execute(_CLAIM_SQL, {
@@ -144,6 +188,8 @@ def claim_next(db: Session, task_types: list[str], worker_id: str,
         "lease_minutes": lease_minutes,
         "task_types": task_types,
     }).mappings().first()
+    if row is not None:
+        _event(db, row["id"], row["task_type"], "claimed", actor, worker_id=worker_id)
     db.commit()
     if row is None:
         return None
@@ -157,7 +203,8 @@ def claim_next(db: Session, task_types: list[str], worker_id: str,
     return result
 
 
-def complete_task(db: Session, task_id: str, claim_token: str, result: dict) -> Task:
+def complete_task(db: Session, task_id: str, claim_token: str, result: dict,
+                  actor=None) -> Task:
     task = get_task(db, task_id)
     if task.status != "claimed":
         raise TaskServiceError(f"task {task_id} is not claimed (status={task.status})")
@@ -170,12 +217,13 @@ def complete_task(db: Session, task_id: str, claim_token: str, result: dict) -> 
     task.progress_stage = "complete"
     task.progress_message = "Task completed"
     task.progress_updated_at = task.completed_at
+    _event(db, task.id, task.task_type, "completed", actor, worker_id=task.claimed_by)
     db.commit()
     db.refresh(task)
     return task
 
 
-def fail_task(db: Session, task_id: str, claim_token: str, error: str) -> Task:
+def fail_task(db: Session, task_id: str, claim_token: str, error: str, actor=None) -> Task:
     task = get_task(db, task_id)
     if task.status != "claimed":
         raise TaskServiceError(f"task {task_id} is not claimed (status={task.status})")
@@ -188,6 +236,7 @@ def fail_task(db: Session, task_id: str, claim_token: str, error: str) -> Task:
     task.progress_stage = "failed"
     task.progress_message = error[:500]
     task.progress_updated_at = task.completed_at
+    _event(db, task.id, task.task_type, "failed", actor, worker_id=task.claimed_by)
     db.commit()
     db.refresh(task)
     return task

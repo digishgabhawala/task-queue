@@ -2,14 +2,14 @@ begin;
 
 create extension if not exists pgtap with schema extensions;
 
-select plan(33);
+select plan(44);
 
 -- Every queue table in the exposed public schema must have RLS enabled.
 select ok(
   c.relrowsecurity,
   format('RLS is enabled on public.%I', expected.table_name)
 )
-from (values ('tasks'), ('workers'), ('artifacts')) as expected(table_name)
+from (values ('tasks'), ('workers'), ('artifacts'), ('task_events')) as expected(table_name)
 join pg_namespace n on n.nspname = 'public'
 join pg_class c on c.relnamespace = n.oid and c.relname = expected.table_name;
 
@@ -24,7 +24,7 @@ select is(
   0::bigint,
   format('public.%I has no direct-access policies', expected.table_name)
 )
-from (values ('tasks'), ('workers'), ('artifacts')) as expected(table_name);
+from (values ('tasks'), ('workers'), ('artifacts'), ('task_events')) as expected(table_name);
 
 -- Supabase's publishable key assumes anon or authenticated. Neither role may
 -- retain a direct CRUD grant, independently of the RLS default-deny policy.
@@ -44,7 +44,7 @@ select ok(
 from (
   select role_name, table_name, privilege_name
   from (values ('anon'), ('authenticated')) as roles(role_name)
-  cross join (values ('tasks'), ('workers'), ('artifacts')) as tables(table_name)
+  cross join (values ('tasks'), ('workers'), ('artifacts'), ('task_events')) as tables(table_name)
   cross join (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) as privileges(privilege_name)
 ) as expected;
 
@@ -54,7 +54,7 @@ select lives_ok(
   format('select count(*) from public.%I', expected.table_name),
   format('table owner can still read public.%I', expected.table_name)
 )
-from (values ('tasks'), ('workers'), ('artifacts')) as expected(table_name);
+from (values ('tasks'), ('workers'), ('artifacts'), ('task_events')) as expected(table_name);
 
 select * from finish();
 rollback;

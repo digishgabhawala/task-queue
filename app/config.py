@@ -7,6 +7,8 @@ import re
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .routing import parse_routes
+
 DEMO_REEL_PRODUCER_IDENTITY = "demo-reel"
 
 
@@ -49,6 +51,9 @@ class Settings(BaseSettings):
     # Compatibility rollout: missing keys are accepted while false, but any
     # key that is presented is still validated against its route class.
     machine_auth_required: bool = False
+    # Which worker keys may claim which task types (see app/routing.py).
+    # Unset means routing.DEFAULT_ROUTES: Showrun tasks go to operator keys only.
+    task_type_routes: str | None = None
 
     default_lease_minutes: int = 60
     default_retention_hours: int = 48
@@ -126,6 +131,7 @@ class Settings(BaseSettings):
                         f"SERVICE_API_KEYS identity {DEMO_REEL_PRODUCER_IDENTITY!r} "
                         "conflicts with DEMO_REEL_PRODUCER_API_KEY_HASH"
                     )
+        parse_routes(self.task_type_routes)  # refuse to start on a typo
         if self.machine_auth_required and not self.service_key_hashes:
             raise ValueError("SERVICE_API_KEYS is required when MACHINE_AUTH_REQUIRED=true")
         if self.machine_auth_required and not self.worker_key_hashes:

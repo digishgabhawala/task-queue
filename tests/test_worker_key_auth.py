@@ -163,7 +163,7 @@ def test_users_key_claims_only_as_its_own_worker(make_profile):
     _, key, _ = _new_key(make_profile)
     assert _register(key, worker_id="mine").status_code == 200
     assert _claim(key, "mine").status_code == 204
-    assert _claim(key).status_code == 204
+    assert _claim(key).status_code == 422          # a user's key must name its worker
     assert _claim(key, "admin-laptop").status_code == 409
     assert _claim(key, "never-registered").status_code == 409
     assert _claim(ENV_KEY, "anything").status_code == 204    # env keys unchanged

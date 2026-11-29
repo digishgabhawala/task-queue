@@ -47,6 +47,24 @@ class Task(Base):
     # (see supabase/migrations) -- set at submission time so even a task
     # that's never claimed still gets swept eventually.
     expires_at = Column(DateTime(timezone=True), nullable=False)
+    # The producer identity that submitted the task (e.g. "producer:showrun").
+    # Null for tasks from before 2026-11-30; those stay readable by any producer.
+    submitted_by = Column(String, nullable=True)
+
+
+class TaskEvent(Base):
+    """Activity log: who submitted, claimed, completed or failed a task.
+    Identities and times only -- never payloads, results or errors."""
+    __tablename__ = "task_events"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    task_id = Column(UUID(as_uuid=False), nullable=False, index=True)
+    task_type = Column(String, nullable=False)
+    event = Column(String, nullable=False)
+    actor = Column(String, nullable=False)
+    actor_user_id = Column(UUID(as_uuid=False), nullable=True)
+    worker_id = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now, nullable=False)
 
 
 class Worker(Base):

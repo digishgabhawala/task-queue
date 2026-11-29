@@ -66,6 +66,33 @@ During a coordinated migration only, set
 present but invalid/wrong-role key is still rejected. Give every client its
 raw key before switching the server to `true`.
 
+### Which worker may claim which task type (`TASK_TYPE_ROUTES`)
+
+A worker names the task types it wants, so the server decides what each key
+may take. `TASK_TYPE_ROUTES` is a semicolon list of `pattern=identity|identity`
+rules (`app/routing.py`):
+
+```text
+TASK_TYPE_ROUTES=showrun_*=user:<owner's Supabase user id>
+TASK_TYPE_ROUTES=showrun_*=worker:digish-macbook|user:<uuid>; showrun_analyze_script=*
+```
+
+- `pattern` is an exact task type or a prefix ending in `*`. The most specific
+  match wins (exact beats prefix, longer prefix beats shorter).
+- `identity` is `worker:<name>` (a `WORKER_API_KEYS` entry), `worker:*`,
+  `user:<uuid>` (every self-service key that user owns), `user:*` or `*`.
+- Task types no rule matches stay open to every worker.
+- **Unset means `showrun_*=worker:*`**: Showrun work goes only to operator
+  keys. A self-service key asking only for refused types gets `403`; asking
+  for a mix claims only the allowed ones.
+- A self-service key must send `worker_id` (`422` otherwise), and that worker
+  must be registered to the key's owner (`409` otherwise).
+
+Every submit, claim, completion, failure and expired-lease reclaim is written
+to `task_events` (identities and times only, kept 90 days). A producer reads
+only tasks it submitted (`GET /tasks/{id}`), plus older tasks with no recorded
+submitter, and can read where its task ran with `GET /tasks/{id}/events`.
+
 ### Additive Demo Reel rollout
 
 1. Generate a new raw key in a secure local shell and compute its SHA-256 hash
