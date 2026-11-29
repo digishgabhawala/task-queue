@@ -171,3 +171,12 @@ access token with Supabase Auth and then applies the administrator allow-list.
   ownership continues to use the Supabase user ID (`sub`).
 - Consider local JWKS verification when traffic justifies removing the
   Supabase user lookup from each protected request.
+
+### Least-privilege database login (prepared, not applied)
+
+`supabase/roles/task_queue_app.sql` creates a `task_queue_app` login that can
+reach only the queue tables (plus read `platform.profiles`), instead of the
+shared `postgres` owner login. It was checked on the local stack inside a
+rolled-back transaction: the role reads queue rows through row-level security
+and is refused (42501) on `linkedin`, `showrun` and writes to
+`platform.profiles`. Apply steps are in the file header.
