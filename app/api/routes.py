@@ -21,6 +21,7 @@ from ..config import settings
 from ..db import get_db
 from ..models import Artifact, Task, Worker, WorkerKey
 from ..schemas import (
+    ClaimCheckRequest,
     TaskCompleteRequest,
     TaskFailRequest,
     TaskSubmitRequest,
@@ -219,6 +220,26 @@ def get_task(
         return _serialize_task(tsvc.get_task_for_producer(db, task_id, producer.id))
     except tsvc.TaskServiceError as e:
         raise HTTPException(404, str(e))
+
+
+@router.post("/tasks/{task_id}/claim-check")
+def claim_check(
+    task_id: str,
+    req: ClaimCheckRequest,
+    db: Session = Depends(get_db),
+    producer: AuthUser = Depends(require_producer_strict),
+):
+    """Is this task claimed right now with this claim token, and by whom?
+    Only the submitting producer may ask; a wrong token reveals nothing."""
+    try:
+        task = tsvc.get_task_for_producer(db, task_id, producer.id)
+    except tsvc.TaskServiceError as e:
+        raise HTTPException(404, str(e))
+    holder = tsvc.claim_holder(db, task, req.claim_token)
+    if holder is None:
+        return {"claimed": False}
+    return {"claimed": True, "worker_id": holder.worker_id, "actor": holder.actor,
+            "actor_user_id": holder.actor_user_id, "lease_expires_at": task.lease_expires_at}
 
 
 @router.get("/tasks/{task_id}/events")

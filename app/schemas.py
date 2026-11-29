@@ -23,6 +23,10 @@ class TaskFailRequest(BaseModel):
     error: str
 
 
+class ClaimCheckRequest(BaseModel):
+    claim_token: str = Field(max_length=200)
+
+
 class WorkerRegisterRequest(BaseModel):
     worker_id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=200)

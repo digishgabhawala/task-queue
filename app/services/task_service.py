@@ -6,6 +6,7 @@ queued -> claimed -> done|failed safely under concurrent workers.
 """
 from __future__ import annotations
 
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -88,6 +89,26 @@ def get_task_for_producer(db: Session, task_id: str, producer_id: str) -> Task:
     if task.submitted_by is not None and task.submitted_by != producer_id:
         raise TaskServiceError(f"task {task_id} not found")
     return task
+
+
+def claim_holder(db: Session, task: Task, claim_token: str) -> TaskEvent | None:
+    """The 'claimed' event of the worker that holds `task` right now with
+    `claim_token`, or None (wrong token, finished, or lease ran out). A
+    producer's gateway uses this to trust a worker for one task only."""
+    if task.status != "claimed" or not task.claim_token:
+        return None
+    if task.lease_expires_at is None or task.lease_expires_at <= _now():
+        return None
+    if not hmac.compare_digest(task.claim_token.encode(), claim_token.encode()):
+        return None
+    event = (db.query(TaskEvent)
+             .filter(TaskEvent.task_id == task.id, TaskEvent.event == "claimed")
+             .order_by(TaskEvent.id.desc()).first())
+    if event is None or event.worker_id != task.claimed_by:
+        # Claimed before the activity log existed: the claimer is unknown, so
+        # the gateway must not trust it.
+        return None
+    return event
 
 
 def list_events(db: Session, task_id: str) -> list[TaskEvent]:

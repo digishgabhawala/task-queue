@@ -131,3 +131,56 @@ def test_the_submitting_producer_reads_where_its_task_ran():
     assert set(mine.json()[1]) == {"event", "actor", "actor_user_id", "worker_id", "created_at"}
     assert client.get(f"/api/queue/tasks/{task_id}/events",
                       headers={"X-API-Key": LINKEDIN_KEY}).status_code == 404
+
+
+# --- claim-check: how a producer's gateway trusts the worker holding a task ---
+
+def _claimed(task_id_key=SHOWRUN_KEY):
+    task_id = _submit(task_id_key)
+    claimed = client.get("/api/queue/tasks/next", headers={"X-API-Key": WORKER_KEY},
+                         params={"task_types": "probe", "worker_id": "mac-1"}).json()
+    return task_id, claimed["claim_token"]
+
+
+def _check(task_id, token, key=SHOWRUN_KEY):
+    return client.post(f"/api/queue/tasks/{task_id}/claim-check", headers={"X-API-Key": key},
+                       json={"claim_token": token})
+
+
+def test_claim_check_names_the_worker_holding_the_task():
+    task_id, token = _claimed()
+    resp = _check(task_id, token)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["claimed"] is True
+    assert (body["worker_id"], body["actor"], body["actor_user_id"]) == ("mac-1", "worker:mac", None)
+    assert body["lease_expires_at"]
+    assert "claim_token" not in body
+
+
+def test_claim_check_refuses_a_wrong_token_without_saying_who_holds_it():
+    task_id, _ = _claimed()
+    resp = _check(task_id, "00000000-0000-4000-8000-000000000000")
+    assert resp.status_code == 200 and resp.json() == {"claimed": False}
+
+
+def test_claim_check_is_false_once_the_task_is_finished():
+    task_id, token = _claimed()
+    client.post(f"/api/queue/tasks/{task_id}/complete", headers={"X-API-Key": WORKER_KEY},
+                json={"claim_token": token, "result": {}})
+    assert _check(task_id, token).json() == {"claimed": False}
+
+
+def test_claim_check_is_false_after_the_lease_runs_out():
+    task_id, token = _claimed()
+    with engine.begin() as conn:
+        conn.execute(text("update tasks set lease_expires_at = now() - interval '1 minute' "
+                          "where id = cast(:i as uuid)"), {"i": task_id})
+    assert _check(task_id, token).json() == {"claimed": False}
+
+
+def test_claim_check_is_only_for_the_producer_that_submitted_the_task():
+    task_id, token = _claimed()
+    assert _check(task_id, token, key=LINKEDIN_KEY).status_code == 404
+    assert client.post(f"/api/queue/tasks/{task_id}/claim-check", headers={"X-API-Key": WORKER_KEY},
+                       json={"claim_token": token}).status_code == 401
