@@ -111,6 +111,28 @@ def claim_holder(db: Session, task: Task, claim_token: str) -> TaskEvent | None:
     return event
 
 
+# How long after finishing a task its worker may still prove it held it, so a
+# producer's gateway can accept a "task finished, move on" nudge from it.
+FINISHED_PROOF_WINDOW = timedelta(minutes=10)
+
+
+def finished_by_holder(db: Session, task: Task, claim_token: str) -> TaskEvent | None:
+    """The 'claimed' event of the worker that finished `task` with
+    `claim_token` in the last FINISHED_PROOF_WINDOW, or None."""
+    if task.status not in ("done", "failed") or not task.claim_token or task.completed_at is None:
+        return None
+    if task.completed_at <= _now() - FINISHED_PROOF_WINDOW:
+        return None
+    if not hmac.compare_digest(task.claim_token.encode(), claim_token.encode()):
+        return None
+    event = (db.query(TaskEvent)
+             .filter(TaskEvent.task_id == task.id, TaskEvent.event == "claimed")
+             .order_by(TaskEvent.id.desc()).first())
+    if event is None or event.worker_id != task.claimed_by:
+        return None
+    return event
+
+
 def list_events(db: Session, task_id: str) -> list[TaskEvent]:
     return list(db.query(TaskEvent).filter(TaskEvent.task_id == task_id)
                 .order_by(TaskEvent.id).all())

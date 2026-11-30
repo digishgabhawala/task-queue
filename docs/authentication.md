@@ -94,9 +94,13 @@ only tasks it submitted (`GET /tasks/{id}`), plus older tasks with no recorded
 submitter, and can read where its task ran with `GET /tasks/{id}/events`.
 `POST /tasks/{id}/claim-check {claim_token}` (submitting producer only, key
 always required) answers whether the task is claimed right now with that
-token and by which worker; a wrong, finished or expired claim answers
-`{"claimed": false}`. A producer's worker gateway (Showrun Phase B) uses it to
-hand a worker the files of that one task only.
+token and by which worker, plus the task type and payload; a wrong or expired
+claim answers `{"claimed": false}`. If the same token's holder finished the
+task in the last 10 minutes, it answers `{"claimed": false, "finished":
+"done"|"failed", "worker_id", "task_type", "payload"}`, which is enough to
+accept a "move on" nudge but never to hand out files. A producer's worker
+gateway (Showrun Phase B) uses it to hand a worker the files of that one task
+only.
 
 ### Additive Demo Reel rollout
 

@@ -236,10 +236,17 @@ def claim_check(
     except tsvc.TaskServiceError as e:
         raise HTTPException(404, str(e))
     holder = tsvc.claim_holder(db, task, req.claim_token)
-    if holder is None:
-        return {"claimed": False}
-    return {"claimed": True, "worker_id": holder.worker_id, "actor": holder.actor,
-            "actor_user_id": holder.actor_user_id, "lease_expires_at": task.lease_expires_at}
+    if holder is not None:
+        return {"claimed": True, "worker_id": holder.worker_id, "actor": holder.actor,
+                "actor_user_id": holder.actor_user_id, "lease_expires_at": task.lease_expires_at,
+                "task_type": task.task_type, "payload": task.payload}
+    finisher = tsvc.finished_by_holder(db, task, req.claim_token)
+    if finisher is not None:
+        # The worker that held this task finished it moments ago. Enough to
+        # accept a "move on" nudge; not enough to hand out any file.
+        return {"claimed": False, "finished": task.status, "worker_id": finisher.worker_id,
+                "task_type": task.task_type, "payload": task.payload}
+    return {"claimed": False}
 
 
 @router.get("/tasks/{task_id}/events")

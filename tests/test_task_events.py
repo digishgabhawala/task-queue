@@ -155,6 +155,7 @@ def test_claim_check_names_the_worker_holding_the_task():
     assert body["claimed"] is True
     assert (body["worker_id"], body["actor"], body["actor_user_id"]) == ("mac-1", "worker:mac", None)
     assert body["lease_expires_at"]
+    assert (body["task_type"], body["payload"]) == ("probe", {"secret_prompt": "do not log"})
     assert "claim_token" not in body
 
 
@@ -164,11 +165,37 @@ def test_claim_check_refuses_a_wrong_token_without_saying_who_holds_it():
     assert resp.status_code == 200 and resp.json() == {"claimed": False}
 
 
-def test_claim_check_is_false_once_the_task_is_finished():
+def test_claim_check_says_the_holder_just_finished_the_task():
     task_id, token = _claimed()
     client.post(f"/api/queue/tasks/{task_id}/complete", headers={"X-API-Key": WORKER_KEY},
                 json={"claim_token": token, "result": {}})
+    assert _check(task_id, token).json() == {
+        "claimed": False, "finished": "done", "worker_id": "mac-1",
+        "task_type": "probe", "payload": {"secret_prompt": "do not log"}}
+
+
+def test_claim_check_says_the_holder_just_failed_the_task():
+    task_id, token = _claimed()
+    client.post(f"/api/queue/tasks/{task_id}/fail", headers={"X-API-Key": WORKER_KEY},
+                json={"claim_token": token, "error": "boom"})
+    assert _check(task_id, token).json()["finished"] == "failed"
+
+
+def test_claim_check_forgets_a_finished_task_after_ten_minutes():
+    task_id, token = _claimed()
+    client.post(f"/api/queue/tasks/{task_id}/complete", headers={"X-API-Key": WORKER_KEY},
+                json={"claim_token": token, "result": {}})
+    with engine.begin() as conn:
+        conn.execute(text("update tasks set completed_at = now() - interval '11 minutes' "
+                          "where id = cast(:i as uuid)"), {"i": task_id})
     assert _check(task_id, token).json() == {"claimed": False}
+
+
+def test_claim_check_reveals_nothing_about_a_finished_task_for_a_wrong_token():
+    task_id, token = _claimed()
+    client.post(f"/api/queue/tasks/{task_id}/complete", headers={"X-API-Key": WORKER_KEY},
+                json={"claim_token": token, "result": {}})
+    assert _check(task_id, "00000000-0000-4000-8000-000000000000").json() == {"claimed": False}
 
 
 def test_claim_check_is_false_after_the_lease_runs_out():
