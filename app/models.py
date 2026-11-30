@@ -1,7 +1,16 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from .db import Base
@@ -50,6 +59,8 @@ class Task(Base):
     # The producer identity that submitted the task (e.g. "producer:showrun").
     # Null for tasks from before 2026-11-30; those stay readable by any producer.
     submitted_by = Column(String, nullable=True)
+    # The person behind the task, named by the producer; decides group placement.
+    owner_user_id = Column(UUID(as_uuid=False), nullable=True)
 
 
 class TaskEvent(Base):
@@ -125,3 +136,41 @@ class WorkerKey(Base):
     created_at = Column(DateTime(timezone=True), default=_now, nullable=False)
     last_used_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_by = Column(String, nullable=True)  # an admin's email, when not the key's user
+
+
+class WorkerGroup(Base):
+    """Friends who trust each other's machines (security Phase B, Option 3)."""
+    __tablename__ = "worker_groups"
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name = Column(String, nullable=False)
+    created_by = Column(UUID(as_uuid=False), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, nullable=False)
+
+
+class WorkerGroupMember(Base):
+    __tablename__ = "worker_group_members"
+
+    group_id = Column(UUID(as_uuid=False), ForeignKey("worker_groups.id", ondelete="CASCADE"),
+                      primary_key=True)
+    user_id = Column(UUID(as_uuid=False), primary_key=True)
+    role = Column(String, nullable=False)  # owner | member
+    share_tasks = Column(Boolean, nullable=False, default=False)  # group machines may run my tasks
+    serve_tasks = Column(Boolean, nullable=False, default=False)  # my machines may run group tasks
+    joined_at = Column(DateTime(timezone=True), default=_now, nullable=False)
+
+
+class WorkerGroupInvite(Base):
+    """A single-use invite code. Only its sha256 is stored."""
+    __tablename__ = "worker_group_invites"
+
+    id = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
+    group_id = Column(UUID(as_uuid=False), ForeignKey("worker_groups.id", ondelete="CASCADE"),
+                      nullable=False)
+    code_hash = Column(String, nullable=False, unique=True)
+    created_by = Column(UUID(as_uuid=False), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_by = Column(UUID(as_uuid=False), nullable=True)
+    used_at = Column(DateTime(timezone=True), nullable=True)

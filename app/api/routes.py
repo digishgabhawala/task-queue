@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .. import routing, storage
@@ -22,6 +24,9 @@ from ..db import get_db
 from ..models import Artifact, Task, Worker, WorkerKey
 from ..schemas import (
     ClaimCheckRequest,
+    GroupCreateRequest,
+    GroupJoinRequest,
+    GroupSwitchesRequest,
     TaskCompleteRequest,
     TaskFailRequest,
     TaskSubmitRequest,
@@ -30,6 +35,7 @@ from ..schemas import (
     WorkerRegisterRequest,
 )
 from ..services import artifact_service as asvc
+from ..services import group_service as gsvc
 from ..services import task_service as tsvc
 from ..services import worker_key_service as wksvc
 from ..services import worker_service as wsvc
@@ -58,6 +64,7 @@ def _serialize_task(task: Task) -> dict:
         "progress_total": task.progress_total,
         "progress_updated_at": task.progress_updated_at,
         "expires_at": task.expires_at,
+        "owner_user_id": task.owner_user_id,
     }
 
 
@@ -169,7 +176,8 @@ def submit_task(
     producer: AuthUser = Depends(require_producer),
 ):
     task = tsvc.submit_task(db, req.task_type, req.payload, req.lease_minutes, req.retention_hours,
-                            actor=producer)
+                            actor=producer,
+                            owner_user_id=str(req.owner_user_id) if req.owner_user_id else None)
     return _serialize_task(task)
 
 
@@ -204,7 +212,8 @@ def claim_next(task_types: str = Query(..., description="comma-separated task_ty
     if not allowed:
         raise HTTPException(403, "This worker key may not claim: " + ", ".join(refused))
     claimed = tsvc.claim_next(db, allowed, worker_id or f"worker-{uuid.uuid4().hex[:8]}",
-                              lease_minutes, actor=caller)
+                              lease_minutes, actor=caller,
+                              placement_user=gsvc.placement_user(caller))
     if claimed is None:
         return Response(status_code=204)
     return claimed
@@ -378,3 +387,119 @@ def revoke_worker_key(
         return _serialize_worker_key(wksvc.revoke_key(db, user_id=user.id, key_id=str(key_id)))
     except wksvc.WorkerKeyNotFound as e:
         raise HTTPException(404, str(e))
+
+
+# --- Donor history: which tasks ran on my machines (security Phase B) ---
+
+_HISTORY = text("""
+    select task_id::text as task_id, task_type, event, worker_id, created_at
+    from task_events
+    where actor_user_id = cast(:u as uuid) and event in ('claimed', 'completed', 'failed')
+    order by id desc
+    limit 200
+""")
+
+
+@router.get("/worker-keys/history")
+def worker_key_history(
+    db: Session = Depends(get_db),
+    user: AuthUser = Depends(require_approved_user),
+):
+    """Tasks my worker keys took in the last 90 days: type, worker and time,
+    never the task's data."""
+    return [dict(row._mapping) for row in db.execute(_HISTORY, {"u": user.id})]
+
+
+# --- Worker groups (queue controls, security Phase B Option 3) ---
+
+def _group_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except gsvc.GroupError as e:
+        raise HTTPException(e.status, str(e))
+
+
+@router.get("/worker-groups")
+def list_worker_groups(db: Session = Depends(get_db),
+                       user: AuthUser = Depends(require_approved_user)):
+    return {"placement": settings.task_placement, "groups": gsvc.list_groups(db, user_id=user.id)}
+
+
+@router.post("/worker-groups", status_code=201)
+def create_worker_group(req: GroupCreateRequest, db: Session = Depends(get_db),
+                        user: AuthUser = Depends(require_approved_user)):
+    group = _group_call(gsvc.create_group, db, user_id=user.id, name=req.name)
+    return {"id": group.id, "name": group.name}
+
+
+@router.patch("/worker-groups/{group_id}/me")
+def set_worker_group_switches(group_id: uuid.UUID, req: GroupSwitchesRequest,
+                              db: Session = Depends(get_db),
+                              user: AuthUser = Depends(require_approved_user)):
+    member = _group_call(gsvc.set_my_switches, db, user_id=user.id, group_id=str(group_id),
+                         share_tasks=req.share_tasks, serve_tasks=req.serve_tasks)
+    return {"share_tasks": member.share_tasks, "serve_tasks": member.serve_tasks}
+
+
+@router.post("/worker-groups/{group_id}/invites", status_code=201)
+def create_worker_group_invite(group_id: uuid.UUID, response: Response,
+                               db: Session = Depends(get_db),
+                               user: AuthUser = Depends(require_approved_user)):
+    invite = _group_call(gsvc.create_invite, db, user_id=user.id, group_id=str(group_id))
+    response.headers["Cache-Control"] = "no-store"
+    return {"code": invite.code, "expires_at": invite.expires_at}  # shown once
+
+
+@router.post("/worker-groups/join")
+def join_worker_group(req: GroupJoinRequest, db: Session = Depends(get_db),
+                      user: AuthUser = Depends(require_approved_user)):
+    group = _group_call(gsvc.join, db, user_id=user.id, code=req.code)
+    return {"id": group.id, "name": group.name}
+
+
+@router.delete("/worker-groups/{group_id}/me", status_code=204)
+def leave_worker_group(group_id: uuid.UUID, db: Session = Depends(get_db),
+                       user: AuthUser = Depends(require_approved_user)):
+    _group_call(gsvc.leave, db, user_id=user.id, group_id=str(group_id))
+    return Response(status_code=204)
+
+
+@router.delete("/worker-groups/{group_id}/members/{member_user_id}", status_code=204)
+def remove_worker_group_member(group_id: uuid.UUID, member_user_id: uuid.UUID,
+                               db: Session = Depends(get_db),
+                               user: AuthUser = Depends(require_approved_user)):
+    _group_call(gsvc.remove_member, db, user_id=user.id, group_id=str(group_id),
+                member_user_id=str(member_user_id))
+    return Response(status_code=204)
+
+
+# --- Admin: revoke one machine's key without suspending its owner ---
+
+_ADMIN_KEYS = text("""
+    select k.id::text as id, k.name, k.key_prefix as prefix, k.user_id::text as user_id,
+           p.email, k.created_at, k.last_used_at, k.revoked_at, k.revoked_by
+    from worker_keys k left join platform.profiles p on p.user_id = k.user_id
+    order by k.created_at desc
+    limit 500
+""")
+
+
+@router.get("/admin/worker-keys")
+def admin_list_worker_keys(db: Session = Depends(get_db),
+                           _admin: AuthUser = Depends(require_admin)):
+    return [dict(row._mapping) for row in db.execute(_ADMIN_KEYS)]
+
+
+@router.delete("/admin/worker-keys/{key_id}")
+def admin_revoke_worker_key(key_id: uuid.UUID, db: Session = Depends(get_db),
+                            admin: AuthUser = Depends(require_admin)):
+    key = db.get(WorkerKey, str(key_id))
+    if key is None:
+        raise HTTPException(404, "Worker key not found")
+    if key.revoked_at is None:
+        key.revoked_at = datetime.now(timezone.utc)
+        key.revoked_by = admin.email
+        db.commit()
+        db.refresh(key)
+        logger.info("worker key %s revoked by an admin", key.id)
+    return {**_serialize_worker_key(key), "revoked_by": key.revoked_by}

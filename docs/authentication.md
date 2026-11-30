@@ -88,6 +88,35 @@ TASK_TYPE_ROUTES=showrun_*=worker:digish-macbook|user:<uuid>; showrun_analyze_sc
 - A self-service key must send `worker_id` (`422` otherwise), and that worker
   must be registered to the key's owner (`409` otherwise).
 
+### Whose tasks a user's key may take (`TASK_PLACEMENT`, worker groups)
+
+`TASK_TYPE_ROUTES` decides which task *types* a key may take. Groups decide
+*whose* tasks (security Phase B, Option 3, private by default):
+
+- A producer names the person behind a task: `POST /tasks` with
+  `owner_user_id` (a Supabase user id). Showrun sends the project's owner.
+- `TASK_PLACEMENT=open` (default): nothing changes; any permitted key takes
+  any task.
+- `TASK_PLACEMENT=groups`: a user's self-service key takes a task only if the
+  task's `owner_user_id` is that user, or both people are in a worker group
+  where the task's owner switched on **share my tasks** and the key's owner
+  switched on **serve this group**. Tasks without an owner go only to
+  operator keys (`WORKER_API_KEYS`) and to keys of `PLATFORM_WORKER_USERS`
+  (the owner's own machines), which serve every task.
+
+Group endpoints (signed-in, approved users): `GET /worker-groups`,
+`POST /worker-groups {name}`, `PATCH /worker-groups/{id}/me {share_tasks,
+serve_tasks}`, `POST /worker-groups/{id}/invites` (owner; a single-use code
+shown once, valid 7 days, only its hash stored), `POST /worker-groups/join
+{code}`, `DELETE /worker-groups/{id}/me` (the owner leaving deletes the
+group), `DELETE /worker-groups/{id}/members/{user_id}` (owner). Both switches
+start off. Members see each other's email.
+
+`GET /worker-keys/history` lists the tasks a user's keys took in the last 90
+days (type, worker, time; never the data). Admins can list every key with
+`GET /admin/worker-keys` and revoke one machine's key without suspending its
+owner with `DELETE /admin/worker-keys/{id}` (recorded in `revoked_by`).
+
 Every submit, claim, completion, failure and expired-lease reclaim is written
 to `task_events` (identities and times only, kept 90 days). A producer reads
 only tasks it submitted (`GET /tasks/{id}`), plus older tasks with no recorded

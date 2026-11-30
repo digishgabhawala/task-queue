@@ -39,7 +39,7 @@ def _event(db: Session, task_id: str, task_type: str, event: str, actor,
 def submit_task(db: Session, task_type: str, payload: dict,
                 lease_minutes: int | None = None,
                 retention_hours: int | None = None,
-                actor=None) -> Task:
+                actor=None, owner_user_id: str | None = None) -> Task:
     resolved_lease_minutes = (
         lease_minutes if lease_minutes is not None else settings.default_lease_minutes
     )
@@ -59,6 +59,7 @@ def submit_task(db: Session, task_type: str, payload: dict,
         status="queued",
         expires_at=_now() + timedelta(hours=resolved_retention_hours),
         submitted_by=actor.id if actor is not None else None,
+        owner_user_id=owner_user_id,
     )
     db.add(task)
     db.flush()
@@ -179,6 +180,15 @@ _CLAIM_SQL = text("""
     WITH candidate AS (
         SELECT id, lease_minutes FROM tasks
         WHERE status = 'queued' AND task_type = ANY(:task_types)
+          -- Queue controls (group_service): a limited key takes only its
+          -- owner's tasks and tasks shared with it through a group.
+          AND (CAST(:placement_user AS uuid) IS NULL
+               OR tasks.owner_user_id = CAST(:placement_user AS uuid)
+               OR EXISTS (
+                   SELECT 1 FROM worker_group_members donor
+                   JOIN worker_group_members sender ON sender.group_id = donor.group_id
+                   WHERE donor.user_id = CAST(:placement_user AS uuid) AND donor.serve_tasks
+                     AND sender.user_id = tasks.owner_user_id AND sender.share_tasks))
         ORDER BY created_at
         FOR UPDATE SKIP LOCKED
         LIMIT 1
@@ -210,7 +220,8 @@ class _System:
 
 
 def claim_next(db: Session, task_types: list[str], worker_id: str,
-               lease_minutes: int | None = None, actor=None) -> dict | None:
+               lease_minutes: int | None = None, actor=None,
+               placement_user: str | None = None) -> dict | None:
     """Returns a dict (not an ORM Task -- this is a raw claimed snapshot,
     including claim_token which the worker must present to complete/fail)
     or None if nothing queued matches task_types."""
@@ -230,6 +241,7 @@ def claim_next(db: Session, task_types: list[str], worker_id: str,
         "now": now,
         "lease_minutes": lease_minutes,
         "task_types": task_types,
+        "placement_user": placement_user,
     }).mappings().first()
     if row is not None:
         _event(db, row["id"], row["task_type"], "claimed", actor, worker_id=worker_id)

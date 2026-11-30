@@ -41,7 +41,7 @@ for _name, _url in (("DATABASE_URL", settings.database_url),
 @pytest.fixture(autouse=True)
 def _clean_tables():
     with engine.begin() as conn:
-        conn.execute(text("TRUNCATE workers, tasks, artifacts, worker_keys, task_events RESTART IDENTITY CASCADE"))
+        conn.execute(text("TRUNCATE workers, tasks, artifacts, worker_keys, task_events, worker_groups, worker_group_members, worker_group_invites RESTART IDENTITY CASCADE"))
     yield
 
 

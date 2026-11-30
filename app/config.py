@@ -3,6 +3,7 @@ sibling repos (character-forge-v2, linkedin-content-agent)."""
 from __future__ import annotations
 
 import re
+import uuid
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -54,6 +55,12 @@ class Settings(BaseSettings):
     # Which worker keys may claim which task types (see app/routing.py).
     # Unset means routing.DEFAULT_ROUTES: Showrun tasks go to operator keys only.
     task_type_routes: str | None = None
+    # Queue controls (security Phase B). "open": any permitted key takes any
+    # task (today). "groups": a user's key takes only its owner's tasks and
+    # tasks shared with it through a group. Operator keys and the users in
+    # PLATFORM_WORKER_USERS (the owner's own machines) serve every task.
+    task_placement: str = "open"
+    platform_worker_users: str = ""
 
     default_lease_minutes: int = 60
     default_retention_hours: int = 48
@@ -62,6 +69,10 @@ class Settings(BaseSettings):
     # The worker shares this .env (WORKER_ID, WORKER_NAME, ...); ignore keys
     # the API itself doesn't use instead of refusing to start.
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @property
+    def platform_worker_user_ids(self) -> frozenset[str]:
+        return frozenset(u.strip().lower() for u in self.platform_worker_users.split(",") if u.strip())
 
     @property
     def admin_emails(self) -> frozenset[str]:
@@ -132,6 +143,10 @@ class Settings(BaseSettings):
                         "conflicts with DEMO_REEL_PRODUCER_API_KEY_HASH"
                     )
         parse_routes(self.task_type_routes)  # refuse to start on a typo
+        if self.task_placement not in ("open", "groups"):
+            raise ValueError("TASK_PLACEMENT must be 'open' or 'groups'")
+        for user_id in self.platform_worker_user_ids:
+            uuid.UUID(user_id)  # PLATFORM_WORKER_USERS must list user UUIDs
         if self.machine_auth_required and not self.service_key_hashes:
             raise ValueError("SERVICE_API_KEYS is required when MACHINE_AUTH_REQUIRED=true")
         if self.machine_auth_required and not self.worker_key_hashes:
