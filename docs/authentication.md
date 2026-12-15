@@ -31,7 +31,7 @@ constant-time comparison.
   fetch one artifact, and read worker availability. `GET /api/workers` also
   accepts a human admin session for the dashboard.
 - Demo Reel may instead use the additive server-only
-  `DEMO_REEL_PRODUCER_API_KEY_HASH`. Its single SHA-256 hash is merged at
+  `DEMO_REEL_PRODUCER_API_KEY_HASH` (Waitless: `WAITLESS_PRODUCER_API_KEY_HASH`, the same way). Its single SHA-256 hash is merged at
   runtime under the fixed `demo-reel` producer identity; this avoids reading
   or rewriting the existing sensitive `SERVICE_API_KEYS` mapping. The raw key
   remains only in Demo Reel's environment as `TASK_QUEUE_API_KEY`.
@@ -54,6 +54,7 @@ The API environment format is a comma-separated name/hash map:
 ```text
 SERVICE_API_KEYS=linkedin-content-agent:<producer-hash>,another-app:<producer-hash>
 DEMO_REEL_PRODUCER_API_KEY_HASH=<demo-reel-producer-hash>
+WAITLESS_PRODUCER_API_KEY_HASH=<waitless-producer-hash>
 WORKER_API_KEYS=digish-macbook:<worker-hash>,colab-worker:<worker-hash>
 MACHINE_AUTH_REQUIRED=true
 ```

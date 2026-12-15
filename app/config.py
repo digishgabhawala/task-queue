@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .routing import parse_routes
 
 DEMO_REEL_PRODUCER_IDENTITY = "demo-reel"
+WAITLESS_PRODUCER_IDENTITY = "waitless"
 
 
 class Settings(BaseSettings):
@@ -46,6 +47,8 @@ class Settings(BaseSettings):
     # separate variable lets it be rolled out without reading or rewriting
     # the existing SERVICE_API_KEYS secret mapping.
     demo_reel_producer_api_key_hash: str = ""
+    # The same, for Waitless (it sends WhatsApp alerts through the queue).
+    waitless_producer_api_key_hash: str = ""
     # Separate worker credentials prevent a worker key from submitting tasks
     # or reading producer results. Use one named hash per machine/session.
     worker_api_keys: str = ""
@@ -86,11 +89,19 @@ class Settings(BaseSettings):
     def service_key_hashes(self) -> dict[str, str]:
         """Producer keys as {sha256 hex: service name}."""
         hashes = self._named_key_hashes(self.service_api_keys)
-        if self.demo_reel_producer_api_key_hash:
-            hashes[self.demo_reel_producer_api_key_hash.lower()] = (
-                DEMO_REEL_PRODUCER_IDENTITY
-            )
+        for identity, _setting, digest in self._app_producer_hashes():
+            if digest:
+                hashes[digest.lower()] = identity
         return hashes
+
+    def _app_producer_hashes(self) -> list[tuple[str, str, str]]:
+        """(identity, setting name, hash) for the per-app producer variables."""
+        return [
+            (DEMO_REEL_PRODUCER_IDENTITY, "DEMO_REEL_PRODUCER_API_KEY_HASH",
+             self.demo_reel_producer_api_key_hash),
+            (WAITLESS_PRODUCER_IDENTITY, "WAITLESS_PRODUCER_API_KEY_HASH",
+             self.waitless_producer_api_key_hash),
+        ]
 
     @property
     def worker_key_hashes(self) -> dict[str, str]:
@@ -106,6 +117,22 @@ class Settings(BaseSettings):
                 hashes[digest.strip().lower()] = name.strip()
         return hashes
 
+    def _check_app_hash(self, identity: str, setting: str, value: str) -> str:
+        digest = value.strip().lower()
+        if value and not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"{setting} must be a SHA-256 hex digest")
+        if digest:
+            for entry in filter(None, (e.strip() for e in self.service_api_keys.split(","))):
+                name, _, other = entry.partition(":")
+                name, other = name.strip(), other.strip().lower()
+                if other == digest and name != identity:
+                    raise ValueError(f"{setting} conflicts with a different "
+                                     "SERVICE_API_KEYS identity")
+                if name == identity and other != digest:
+                    raise ValueError(f"SERVICE_API_KEYS identity {identity!r} "
+                                     f"conflicts with {setting}")
+        return digest
+
     @model_validator(mode="after")
     def validate_auth_configuration(self) -> Settings:
         for setting_name, configured in (
@@ -118,30 +145,12 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"{setting_name} entries must be name:<sha256 hex of the key>"
                     )
-        demo_reel_hash = self.demo_reel_producer_api_key_hash.strip().lower()
-        if self.demo_reel_producer_api_key_hash and not re.fullmatch(
-            r"[0-9a-f]{64}", demo_reel_hash
-        ):
-            raise ValueError(
-                "DEMO_REEL_PRODUCER_API_KEY_HASH must be a SHA-256 hex digest"
-            )
-        self.demo_reel_producer_api_key_hash = demo_reel_hash
-        if demo_reel_hash:
-            for entry in filter(
-                None, (e.strip() for e in self.service_api_keys.split(","))
-            ):
-                name, _, digest = entry.partition(":")
-                name, digest = name.strip(), digest.strip().lower()
-                if digest == demo_reel_hash and name != DEMO_REEL_PRODUCER_IDENTITY:
-                    raise ValueError(
-                        "DEMO_REEL_PRODUCER_API_KEY_HASH conflicts with a different "
-                        "SERVICE_API_KEYS identity"
-                    )
-                if name == DEMO_REEL_PRODUCER_IDENTITY and digest != demo_reel_hash:
-                    raise ValueError(
-                        f"SERVICE_API_KEYS identity {DEMO_REEL_PRODUCER_IDENTITY!r} "
-                        "conflicts with DEMO_REEL_PRODUCER_API_KEY_HASH"
-                    )
+        self.demo_reel_producer_api_key_hash = self._check_app_hash(
+            DEMO_REEL_PRODUCER_IDENTITY, "DEMO_REEL_PRODUCER_API_KEY_HASH",
+            self.demo_reel_producer_api_key_hash)
+        self.waitless_producer_api_key_hash = self._check_app_hash(
+            WAITLESS_PRODUCER_IDENTITY, "WAITLESS_PRODUCER_API_KEY_HASH",
+            self.waitless_producer_api_key_hash)
         parse_routes(self.task_type_routes)  # refuse to start on a typo
         if self.task_placement not in ("open", "groups"):
             raise ValueError("TASK_PLACEMENT must be 'open' or 'groups'")

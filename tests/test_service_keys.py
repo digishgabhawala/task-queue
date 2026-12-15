@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app import auth
-from app.config import DEMO_REEL_PRODUCER_IDENTITY, Settings
+from app.config import DEMO_REEL_PRODUCER_IDENTITY, WAITLESS_PRODUCER_IDENTITY, Settings
 from app.main import app
 
 RAW_KEY = "tq_test_linkedin_key_0123456789"
@@ -47,6 +47,7 @@ def _enable(monkeypatch, keys=f"linkedin-content-agent:{HASH}"):
     monkeypatch.setattr(auth.settings, "auth_admin_emails", "admin@example.com")
     monkeypatch.setattr(auth.settings, "service_api_keys", keys)
     monkeypatch.setattr(auth.settings, "demo_reel_producer_api_key_hash", "")
+    monkeypatch.setattr(auth.settings, "waitless_producer_api_key_hash", "")
 
 
 def test_valid_service_key_identifies_the_app(monkeypatch):
@@ -180,3 +181,27 @@ def test_enforcement_requires_both_key_classes(missing):
     values[missing] = ""
     with pytest.raises(ValueError, match=missing.upper()):
         Settings(_env_file=None, machine_auth_required=True, **values)
+
+
+WAITLESS_RAW_KEY = "tq_test_waitless_key_0123456789"
+WAITLESS_HASH = hashlib.sha256(WAITLESS_RAW_KEY.encode()).hexdigest()
+
+
+def test_waitless_key_is_merged_next_to_demo_reel():
+    s = Settings(_env_file=None, demo_reel_producer_api_key_hash=DEMO_REEL_HASH,
+                 waitless_producer_api_key_hash=WAITLESS_HASH.upper())
+    assert s.service_key_hashes == {DEMO_REEL_HASH: DEMO_REEL_PRODUCER_IDENTITY,
+                                    WAITLESS_HASH: WAITLESS_PRODUCER_IDENTITY}
+
+
+def test_waitless_key_is_authorized_as_its_own_producer(monkeypatch):
+    _enable(monkeypatch)
+    monkeypatch.setattr(auth.settings, "waitless_producer_api_key_hash", WAITLESS_HASH)
+    resp = _producer_probe_app().get("/probe", headers={"X-API-Key": WAITLESS_RAW_KEY})
+    assert resp.status_code == 200
+    assert resp.json()["id"] == f"producer:{WAITLESS_PRODUCER_IDENTITY}"
+
+
+def test_malformed_waitless_hash_fails_at_startup():
+    with pytest.raises(ValueError, match="WAITLESS_PRODUCER_API_KEY_HASH"):
+        Settings(_env_file=None, waitless_producer_api_key_hash="nope")
